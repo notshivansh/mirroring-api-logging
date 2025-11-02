@@ -1,15 +1,15 @@
 package ssl
 
 import (
-	"fmt"
-	"github.com/akto-api-security/mirroring-api-logging/ebpf/bpfwrapper"
-	"log/slog"
-	"os/exec"
-	"regexp"
-	"strconv"
-	"strings"
-
-	"github.com/iovisor/gobpf/bcc"
+    "fmt"
+    "github.com/akto-api-security/mirroring-api-logging/ebpf/bpfwrapper"
+    "github.com/cilium/ebpf"
+    "github.com/cilium/ebpf/link"
+    "log/slog"
+    "os/exec"
+    "regexp"
+    "strconv"
+    "strings"
 )
 
 var (
@@ -21,17 +21,17 @@ var (
 	openSSLVersionRegex = regexp.MustCompile(`^OpenSSL\s+(?P<Major>\d)\.(?P<Minor>\d)\.(?P<Fix>\d+)\w?`)
 )
 
-func TryOpensslProbes(m map[string]bool, bpfModule *bcc.Module) (bool, error) {
+func TryOpensslProbes(m map[string]bool, programs map[string]*ebpf.Program) (bool, []link.Link, error) {
 
 	var libCryptoPath, libSslPath string
 	modules, err := FindModules(m, LibCryptoName, LibSslName)
 
 	if err != nil {
-		return false, err
+        return false, nil, err
 	}
 
 	if len(modules) == 0 {
-		return false, fmt.Errorf("no modules found")
+        return false, nil, fmt.Errorf("no modules found")
 	}
 	slog.Debug("Modules found", "modules", modules)
 	if libCrypto, exist := modules[LibCryptoName]; exist && len(libCrypto) > 0 {
@@ -41,40 +41,46 @@ func TryOpensslProbes(m map[string]bool, bpfModule *bcc.Module) (bool, error) {
 		libSslPath = libssl
 	}
 	if len(modules) != 2 {
-		return false, fmt.Errorf("the OpenSSL library not complete, libCrypto: %s, libssl: %s", libCryptoPath, libSslPath)
+        return false, nil, fmt.Errorf("the OpenSSL library not complete, libCrypto: %s, libssl: %s", libCryptoPath, libSslPath)
 	}
 
 	addresses, err := buildOpenSSLSymAddrConfig(libCryptoPath)
 	if err != nil {
-		return false, err
+        return false, nil, err
 	}
 	if addresses == nil {
-		return false, fmt.Errorf("could not found the symbol address config")
+        return false, nil, fmt.Errorf("could not found the symbol address config")
 	}
 
 	slog.Debug("Attaching on", "path", libSslPath)
+    var links []link.Link
 	switch addresses.version {
 	case V_1_0:
-		if err := bpfwrapper.AttachUprobes(libSslPath, -1, bpfModule, bpfwrapper.SslHooks_1_0); err != nil {
-			slog.Error("failed to attach SSL uprobe", "error", err)
-		}
-		break
+        l, err := bpfwrapper.AttachUprobes(libSslPath, -1, programs, bpfwrapper.SslHooks_1_0)
+        if err != nil {
+            return false, nil, fmt.Errorf("attach OpenSSL 1.0 uprobes: %w", err)
+        }
+        links = append(links, l...)
 	case V_1_1:
-		if err := bpfwrapper.AttachUprobes(libSslPath, -1, bpfModule, bpfwrapper.SslHooks_1_1); err != nil {
-			slog.Error("failed to attach SSL uprobe", "error", err)
-		}
-		break
+        l, err := bpfwrapper.AttachUprobes(libSslPath, -1, programs, bpfwrapper.SslHooks_1_1)
+        if err != nil {
+            return false, nil, fmt.Errorf("attach OpenSSL 1.1 uprobes: %w", err)
+        }
+        links = append(links, l...)
 	case V_3_0:
-		if err := bpfwrapper.AttachUprobes(libSslPath, -1, bpfModule, bpfwrapper.SslHooks_3_0); err != nil {
-			slog.Error("failed to attach SSL uprobe", "error", err)
-		}
-		if err := bpfwrapper.AttachUprobes(libSslPath, -1, bpfModule, bpfwrapper.SslHooks_3_0_ex); err != nil {
-			slog.Error("failed to attach SSL uprobe", "error", err)
-		}
-		break
+        l, err := bpfwrapper.AttachUprobes(libSslPath, -1, programs, bpfwrapper.SslHooks_3_0)
+        if err != nil {
+            return false, nil, fmt.Errorf("attach OpenSSL 3.0 uprobes: %w", err)
+        }
+        links = append(links, l...)
+        l, err = bpfwrapper.AttachUprobes(libSslPath, -1, programs, bpfwrapper.SslHooks_3_0_ex)
+        if err != nil {
+            return false, nil, fmt.Errorf("attach OpenSSL 3.0 ex uprobes: %w", err)
+        }
+        links = append(links, l...)
 	}
 
-	return true, nil
+    return len(links) > 0, links, nil
 }
 
 type OpenSSLVersion int

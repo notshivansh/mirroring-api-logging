@@ -1,14 +1,14 @@
 package ssl
 
 import (
-	"fmt"
-	"log/slog"
-	"os"
-	"strings"
-	"unsafe"
+    "fmt"
+    "log/slog"
+    "os"
+    "strings"
+    "unsafe"
 
-	"github.com/akto-api-security/mirroring-api-logging/ebpf/uprobeBuilder/host"
-	"github.com/iovisor/gobpf/bcc"
+    "github.com/akto-api-security/mirroring-api-logging/ebpf/uprobeBuilder/host"
+    "github.com/cilium/ebpf"
 )
 
 func FindModules(modules map[string]bool, names ...string) (map[string]string, error) {
@@ -54,65 +54,69 @@ const (
 )
 
 var (
-	goSymAddrsTable   = &bcc.Table{}
-	nodeSymAddrsTable = &bcc.Table{}
+    goSymAddrsMap   *ebpf.Map
+    nodeSymAddrsMap *ebpf.Map
 )
 
-func InitMaps(bpfModule *bcc.Module) {
-	goSymAddrsTable = bcc.NewTable(bpfModule.TableId("go_symaddrs_table"), bpfModule)
-	nodeSymAddrsTable = bcc.NewTable(bpfModule.TableId("node_tlswrap_symaddrs_map"), bpfModule)
+func InitMaps(mapIndex map[string]*ebpf.Map) {
+    goSymAddrsMap = mapIndex["go_symaddrs_table"]
+    nodeSymAddrsMap = mapIndex["node_tlswrap_symaddrs_map"]
 }
 
-func getBccTable(addrType ProbeType) (*bcc.Table, error) {
+func getSymbolMap(addrType ProbeType) (*ebpf.Map, error) {
 	switch addrType {
 	case GoTLS:
-		return goSymAddrsTable, nil
+        if goSymAddrsMap == nil {
+            return nil, fmt.Errorf("go symaddrs map not initialized")
+        }
+        return goSymAddrsMap, nil
 	case Node:
-		return nodeSymAddrsTable, nil
+        if nodeSymAddrsMap == nil {
+            return nil, fmt.Errorf("node symaddrs map not initialized")
+        }
+        return nodeSymAddrsMap, nil
 	}
 	return nil, fmt.Errorf("no table found")
 }
 
 func updateBpfMap(addrType ProbeType, pid int32, symAddrsGo *GoTLSSymbolAddress, symAddrsNode *NodeTLSSymbolAddress) error {
-	var asByteSlice []byte = make([]byte, 0)
+    key := uint32(pid)
+    var value unsafe.Pointer
+    var size uintptr
 	switch addrType {
 	case GoTLS:
-		asByteSlice = (*(*[szGoTls]byte)(unsafe.Pointer(symAddrsGo)))[:]
+        if symAddrsGo == nil {
+            return fmt.Errorf("missing go tls symbol address for pid %d", pid)
+        }
+        value = unsafe.Pointer(symAddrsGo)
+        size = unsafe.Sizeof(*symAddrsGo)
 	case Node:
-		asByteSlice = (*(*[szNodeTls]byte)(unsafe.Pointer(symAddrsNode)))[:]
+        if symAddrsNode == nil {
+            return fmt.Errorf("missing node tls symbol address for pid %d", pid)
+        }
+        value = unsafe.Pointer(symAddrsNode)
+        size = unsafe.Sizeof(*symAddrsNode)
 	}
-	slog.Debug("byte arr", "byteSlice", asByteSlice)
-
-	table, err := getBccTable(addrType)
+    table, err := getSymbolMap(addrType)
 	if err != nil {
 		return fmt.Errorf("updateBpfMap table error key %v failed: %v", pid, err)
 	}
-	key := fmt.Sprint(uint32(pid))
-	keyByte, err := table.KeyStrToBytes(key)
-	if err != nil {
-		return fmt.Errorf("updateBpfMap KeyStrToBytes error key %v failed: %v", pid, err)
-	}
 
-	slog.Debug("key arr", "key", key, "keyByte", keyByte)
-
-	if err := table.Set(keyByte, asByteSlice); err != nil {
-		return fmt.Errorf("table.Set key %v failed: %v", pid, err)
+    valueSlice := unsafe.Slice((*byte)(value), size)
+    if err := table.Update(&key, valueSlice, ebpf.UpdateAny); err != nil {
+        return fmt.Errorf("map update key %v failed: %v", pid, err)
 	}
 	return nil
 }
 
 func DeletePidFromBPFMap(addrType ProbeType, pid int32) error {
-	table, err := getBccTable(addrType)
+    table, err := getSymbolMap(addrType)
 	if err != nil {
 		return fmt.Errorf("DeletePidFromBPFMap table error key %v failed: %v", pid, err)
 	}
-	key := fmt.Sprint(uint32(pid))
-	keyByte, err := table.KeyStrToBytes(key)
-	if err != nil {
-		return fmt.Errorf("DeletePidFromBPFMap KeyStrToBytes error key %v failed: %v", pid, err)
-	}
-	if err := table.Delete(keyByte); err != nil {
-		return fmt.Errorf("DeletePidFromBPFMap table.Delete key %v failed: %v", pid, err)
+    key := uint32(pid)
+    if err := table.Delete(&key); err != nil {
+        return fmt.Errorf("DeletePidFromBPFMap delete key %v failed: %v", pid, err)
 	}
 	return nil
 }
