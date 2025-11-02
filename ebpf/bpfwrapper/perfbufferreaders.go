@@ -1,13 +1,16 @@
 package bpfwrapper
 
 import (
-	"fmt"
-	"github.com/akto-api-security/mirroring-api-logging/trafficUtil/kafkaUtil"
-	"log"
+    "errors"
+    "fmt"
+    "log"
+    "os"
+    "sync"
 
-	"github.com/iovisor/gobpf/bcc"
-
-	"github.com/akto-api-security/mirroring-api-logging/ebpf/connections"
+    "github.com/akto-api-security/mirroring-api-logging/ebpf/connections"
+    "github.com/akto-api-security/mirroring-api-logging/trafficUtil/kafkaUtil"
+    "github.com/cilium/ebpf"
+    "github.com/cilium/ebpf/perf"
 )
 
 // ProbeEventLoop is the signature for the callback functions to extract the events from the input channel.
@@ -16,15 +19,15 @@ type ProbeEventLoop func(inputChan chan []byte, connectionFactory *connections.F
 // ProbeChannel represents a single handler to a channel of events in the BPF.
 type ProbeChannel struct {
 	// Name of the BPF channel.
-	name string
+    name string
 	// Event loop handler, a method which receive a channel for the input events from the implementation, and parse them.
 	eventLoop ProbeEventLoop
 	// A go channel which holds the messages from the BPF module.
 	eventChannel chan []byte
-	// A go channel for lost events.
-	lostEventsChannel chan uint64
-	// The bpf perf map that links our user mode channel to the BPF module.
-	perfMap *bcc.PerfMap
+    // The underlying perf reader streaming events.
+    reader *perf.Reader
+    // Synchronization to ensure goroutines exit before shutdown completes.
+    wg sync.WaitGroup
 }
 
 // NewProbeChannel creates a new probe channel with the given handle for the given bpf channel name.
@@ -36,37 +39,75 @@ func NewProbeChannel(name string, handler ProbeEventLoop) *ProbeChannel {
 }
 
 // Start initiate a goroutine for the event loop handler, for a lost events messages and the perf map.
-func (probeChannel *ProbeChannel) Start(module *bcc.Module, connectionFactory *connections.Factory) error {
-	probeChannel.eventChannel = make(chan []byte, kafkaUtil.EventChanBuffSize)
-	probeChannel.lostEventsChannel = make(chan uint64)
+func (probeChannel *ProbeChannel) Start(perfMap *ebpf.Map, connectionFactory *connections.Factory) error {
+    probeChannel.eventChannel = make(chan []byte, kafkaUtil.EventChanBuffSize)
 
-	table := bcc.NewTable(module.TableId(probeChannel.name), module)
+    pageCount := 8192
+    reader, err := perf.NewReader(perfMap, os.Getpagesize()*pageCount)
+    if err != nil {
+        return fmt.Errorf("failed to init perf reader for %q: %w", probeChannel.name, err)
+    }
+    probeChannel.reader = reader
 
-	var err error
-	probeChannel.perfMap, err = bcc.InitPerfMapWithPageCnt(table, probeChannel.eventChannel, probeChannel.lostEventsChannel, 8192)
-	if err != nil {
-		return fmt.Errorf("failed to init perf mapping for %q due to: %v", probeChannel.name, err)
-	}
+    probeChannel.wg.Add(2)
+    go func() {
+        defer probeChannel.wg.Done()
+        probeChannel.eventLoop(probeChannel.eventChannel, connectionFactory)
+    }()
 
-	go probeChannel.eventLoop(probeChannel.eventChannel, connectionFactory)
-	go func() {
-		log.Printf("⚠️ Lost events on channel, starting to listen for lost events on channel %s", probeChannel.name)
-		for lost := range probeChannel.lostEventsChannel {
-			log.Printf("⚠️ Lost %d events on channel %s", lost, probeChannel.name)
-		}
-	}()
+    go func() {
+        defer probeChannel.wg.Done()
+        defer close(probeChannel.eventChannel)
+        for {
+            record, err := reader.Read()
+            if err != nil {
+                if errors.Is(err, perf.ErrClosed) {
+                    return
+                }
+                log.Printf("⚠️ perf reader %s error: %v", probeChannel.name, err)
+                continue
+            }
 
-	probeChannel.perfMap.Start()
-	return nil
+            if record.LostSamples > 0 {
+                log.Printf("⚠️ Lost %d samples on channel %s", record.LostSamples, probeChannel.name)
+                continue
+            }
+
+            data := make([]byte, len(record.RawSample))
+            copy(data, record.RawSample)
+
+            select {
+            case probeChannel.eventChannel <- data:
+            default:
+                log.Printf("⚠️ Dropping event from channel %s due to full buffer", probeChannel.name)
+            }
+        }
+    }()
+
+    return nil
 }
 
 // LaunchPerfBufferConsumers launches all probe channels.
-func LaunchPerfBufferConsumers(module *bcc.Module, connectionFactory *connections.Factory, probeList []*ProbeChannel) error {
-	for _, probeChannel := range probeList {
-		if err := probeChannel.Start(module, connectionFactory); err != nil {
-			return err
-		}
-	}
+func LaunchPerfBufferConsumers(connectionFactory *connections.Factory, channels map[string]*ProbeChannel, maps map[string]*ebpf.Map) error {
+    for name, probeChannel := range channels {
+        perfMap, ok := maps[name]
+        if !ok {
+            return fmt.Errorf("perf map %q not found", name)
+        }
+        if err := probeChannel.Start(perfMap, connectionFactory); err != nil {
+            return err
+        }
+    }
 
-	return nil
+    return nil
+}
+
+func (probeChannel *ProbeChannel) Close() error {
+    if probeChannel.reader != nil {
+        if err := probeChannel.reader.Close(); err != nil {
+            return err
+        }
+    }
+    probeChannel.wg.Wait()
+    return nil
 }

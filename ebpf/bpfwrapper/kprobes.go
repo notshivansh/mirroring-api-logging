@@ -1,15 +1,13 @@
 package bpfwrapper
 
 import (
-	"log/slog"
-	"runtime"
+    "fmt"
+    "log/slog"
+    "runtime"
 
-	"github.com/akto-api-security/mirroring-api-logging/trafficUtil/utils"
-	"github.com/iovisor/gobpf/bcc"
-)
-
-const (
-	maxActiveConnections = 1024
+    "github.com/akto-api-security/mirroring-api-logging/trafficUtil/utils"
+    "github.com/cilium/ebpf"
+    "github.com/cilium/ebpf/link"
 )
 
 // ProbeType represents whether the probe is an entry or a return.
@@ -69,37 +67,40 @@ func PlatformPrefix() string {
 	}
 }
 
-// AttachKprobes attaches the given Kprobe list.
-func AttachKprobes(bpfModule *bcc.Module, kprobeList []Kprobe) error {
-	for _, probe := range kprobeList {
-		functionToHook := probe.FunctionToHook
-		if probe.IsSyscall {
-			functionToHook = PlatformPrefix() + "sys_" + probe.FunctionToHook
-		}
+// AttachKprobes attaches the given Kprobe list and returns the active links.
+func AttachKprobes(programs map[string]*ebpf.Program, kprobeList []Kprobe) ([]link.Link, error) {
+    var links []link.Link
 
-		probeFD, err := bpfModule.LoadKprobe(probe.HookName)
-		if err != nil {
-			slog.Error("failed to load kprobe", "hook", probe.HookName, "error", err)
-			continue
-		}
+    for _, probe := range kprobeList {
+        functionToHook := probe.FunctionToHook
+        if probe.IsSyscall {
+            functionToHook = PlatformPrefix() + "sys_" + probe.FunctionToHook
+        }
 
-		switch probe.Type {
-		case EntryType:
-			utils.PrintLog("Loading kprobe", "hook", probe.HookName, "as kprobe", functionToHook)
-			if err = bpfModule.AttachKprobe(functionToHook, probeFD, maxActiveConnections); err != nil {
-				slog.Error("failed to attach kprobe", "hook", probe.HookName, "function", functionToHook, "error", err)
-			}
-			continue
-		case ReturnType:
-			utils.PrintLog("Loading kretprobe", "hook", probe.HookName, "as kretprobe", functionToHook)
-			if err = bpfModule.AttachKretprobe(functionToHook, probeFD, maxActiveConnections); err != nil {
-				slog.Error("failed to attach kretprobe", "hook", probe.HookName, "function", functionToHook, "error", err)
-			}
-			continue
-		default:
-			slog.Error("unknown Kprobe type given for hook", "type", probe.Type, "hook", probe.HookName)
-			continue
-		}
-	}
-	return nil
+        prog, ok := programs[probe.HookName]
+        if !ok {
+            return nil, fmt.Errorf("program %q not found", probe.HookName)
+        }
+
+        switch probe.Type {
+        case EntryType:
+            utils.PrintLog("Loading kprobe", "hook", probe.HookName, "as kprobe", functionToHook)
+            l, err := link.Kprobe(functionToHook, prog, nil)
+            if err != nil {
+                return nil, fmt.Errorf("attach kprobe %q to %q: %w", probe.HookName, functionToHook, err)
+            }
+            links = append(links, l)
+        case ReturnType:
+            utils.PrintLog("Loading kretprobe", "hook", probe.HookName, "as kretprobe", functionToHook)
+            l, err := link.Kretprobe(functionToHook, prog, nil)
+            if err != nil {
+                return nil, fmt.Errorf("attach kretprobe %q to %q: %w", probe.HookName, functionToHook, err)
+            }
+            links = append(links, l)
+        default:
+            slog.Error("unknown Kprobe type given for hook", "type", probe.Type, "hook", probe.HookName)
+            continue
+        }
+    }
+    return links, nil
 }

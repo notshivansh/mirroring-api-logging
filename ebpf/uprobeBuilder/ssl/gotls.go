@@ -1,14 +1,15 @@
 package ssl
 
 import (
-	"fmt"
-	"log/slog"
-	"regexp"
-	"strings"
+    "fmt"
+    "log/slog"
+    "regexp"
+    "strings"
 
-	"github.com/akto-api-security/mirroring-api-logging/ebpf/bpfwrapper"
-	"github.com/akto-api-security/mirroring-api-logging/ebpf/uprobeBuilder/elf"
-	"github.com/iovisor/gobpf/bcc"
+    "github.com/akto-api-security/mirroring-api-logging/ebpf/bpfwrapper"
+    "github.com/akto-api-security/mirroring-api-logging/ebpf/uprobeBuilder/elf"
+    "github.com/cilium/ebpf"
+    "github.com/cilium/ebpf/link"
 )
 
 var (
@@ -23,51 +24,51 @@ var (
 	goTLSRuntimeG        = "runtime.g"
 )
 
-func TryGoTLSProbes(pid int32, m map[string]bool, bpfModule *bcc.Module) (bool, error) {
+func TryGoTLSProbes(pid int32, m map[string]bool, programs map[string]*ebpf.Program) (bool, []link.Link, error) {
 
 	symLinkHostPath, err := GetExeSymLinkHostPath(pid)
 	if err != nil {
-		return false, err
+        return false, nil, err
 	}
 
 	isGo := checkGoProcess(symLinkHostPath)
 	if !isGo {
-		return false, fmt.Errorf("Not a go process")
+        return false, nil, fmt.Errorf("Not a go process")
 	} else {
 		slog.Debug("successfully found a go process", "path", symLinkHostPath)
 	}
 
 	elfFile, err := elf.NewFile(symLinkHostPath)
 	if err != nil {
-		return false, fmt.Errorf("read executable file error: %v", err)
+        return false, nil, fmt.Errorf("read executable file error: %v", err)
 	}
 	defer elfFile.Close()
 
 	buildVersionSymbol := elfFile.FindSymbol(buildVersion)
 	if buildVersionSymbol == nil {
-		return false, fmt.Errorf("go build symbol not found")
+        return false, nil, fmt.Errorf("go build symbol not found")
 	}
 
 	v, err := getGoVersion(elfFile, buildVersionSymbol)
 	if err != nil {
-		return false, err
+        return false, nil, err
 	}
 
 	slog.Debug("go version found", "pid", pid, "version", v.String())
 
 	offsets, err := generateGOTLSSymbolOffsets(elfFile, v)
 	if err != nil {
-		return false, err
+        return false, nil, err
 	}
 	if offsets == nil {
-		return false, fmt.Errorf("no offsets found")
+        return false, nil, fmt.Errorf("no offsets found")
 	}
 
 	slog.Debug("go offsets found", "pid", pid, "offsets", offsets)
 
 	// TODO: check egress internal traffic
 	if err := updateBpfMap(GoTLS, pid, offsets, nil); err != nil {
-		return false, fmt.Errorf("setting the Go TLS argument location failure, pid: %d, error: %v", pid, err)
+        return false, nil, fmt.Errorf("setting the Go TLS argument location failure, pid: %d, error: %v", pid, err)
 	}
 
 	for i, probe := range bpfwrapper.GoTlsRetHooks {
@@ -87,12 +88,20 @@ func TryGoTLSProbes(pid int32, m map[string]bool, bpfModule *bcc.Module) (bool, 
 		}
 	}
 
+    var allLinks []link.Link
+
 	slog.Debug("Attaching on", "path", symLinkHostPath)
-	if err := bpfwrapper.AttachUprobes(symLinkHostPath, -1, bpfModule, bpfwrapper.GoTlsHooks); err != nil {
-		slog.Error("failed to attach Go TLS uprobe", "error", err)
-	}
-	if err := bpfwrapper.AttachUprobes(symLinkHostPath, -1, bpfModule, bpfwrapper.GoTlsRetHooks); err != nil {
-		slog.Error("failed to attach Go TLS uretprobe", "error", err)
-	}
-	return true, nil
+    links, err := bpfwrapper.AttachUprobes(symLinkHostPath, -1, programs, bpfwrapper.GoTlsHooks)
+    if err != nil {
+        return false, nil, fmt.Errorf("attach Go TLS entry uprobes: %w", err)
+    }
+    allLinks = append(allLinks, links...)
+
+    links, err = bpfwrapper.AttachUprobes(symLinkHostPath, -1, programs, bpfwrapper.GoTlsRetHooks)
+    if err != nil {
+        return false, nil, fmt.Errorf("attach Go TLS return uprobes: %w", err)
+    }
+    allLinks = append(allLinks, links...)
+
+    return len(allLinks) > 0, allLinks, nil
 }

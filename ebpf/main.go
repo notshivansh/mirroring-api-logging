@@ -5,22 +5,14 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"runtime"
 	"runtime/pprof"
-	"strconv"
 	"sync"
-
-	"strings"
 	"syscall"
 	"time"
 
-	// need an unreleased version of the gobpf library, using from a specific branch, reasoning in the thread below.
-	// https://stackoverflow.com/questions/73714654/not-enough-arguments-in-call-to-c2func-bcc-func-load
-
-	"github.com/iovisor/gobpf/bcc"
-
 	"github.com/akto-api-security/mirroring-api-logging/ebpf/bpfwrapper"
 	"github.com/akto-api-security/mirroring-api-logging/ebpf/connections"
+	"github.com/akto-api-security/mirroring-api-logging/ebpf/kernel"
 	"github.com/akto-api-security/mirroring-api-logging/ebpf/uprobeBuilder/process"
 	"github.com/akto-api-security/mirroring-api-logging/ebpf/uprobeBuilder/ssl"
 	"github.com/akto-api-security/mirroring-api-logging/trafficUtil/apiProcessor"
@@ -28,59 +20,8 @@ import (
 	"github.com/akto-api-security/mirroring-api-logging/trafficUtil/kafkaUtil"
 	"github.com/akto-api-security/mirroring-api-logging/trafficUtil/trafficMetrics"
 	trafficUtils "github.com/akto-api-security/mirroring-api-logging/trafficUtil/utils"
+	"github.com/cilium/ebpf"
 )
-
-var source string = ""
-
-func replaceBpfChunkSizeMacros() {
-	chunkSizeLimit := 4
-	trafficUtils.InitVar("BPF_CHUNK_SIZE_LIMIT", &chunkSizeLimit)
-	source = strings.Replace(source, "CHUNK_SIZE_LIMIT", strconv.Itoa(chunkSizeLimit), -1)
-}
-
-func replaceBpfLogsMacros() {
-
-	printBpfLogsEnv := os.Getenv("PRINT_BPF_LOGS")
-	printBpfLogs := "false"
-	if len(printBpfLogsEnv) > 0 && strings.EqualFold(printBpfLogsEnv, "true") {
-		printBpfLogs = "true"
-	}
-
-	source = strings.Replace(source, "PRINT_BPF_LOGS", printBpfLogs, -1)
-}
-
-func replaceMaxConnectionMapSize() {
-	maxConnectionSizeMapSize := 131072
-	trafficUtils.InitVar("TRAFFIC_MAX_CONNECTION_MAP_SIZE", &maxConnectionSizeMapSize)
-	maxConnectionSizeMapSizeStr := strconv.Itoa(maxConnectionSizeMapSize)
-	source = strings.Replace(source, "TRAFFIC_MAX_CONNECTION_MAP_SIZE", maxConnectionSizeMapSizeStr, -1)
-}
-
-func replaceArchType() {
-	archStr := "TARGET_ARCH_X86_64"
-	if isArmArch() {
-		archStr = "TARGET_ARCH_AARCH64"
-	}
-	source = strings.Replace(source, "ARCH_TYPE", archStr, -1)
-}
-
-func isArmArch() bool {
-	arch := runtime.GOARCH
-	trafficUtils.PrintLog("arch type detected", "arch", arch)
-	if strings.Contains(arch, "arm") {
-		return true
-	}
-	return false
-}
-
-func isAmdArch() bool {
-	arch := runtime.GOARCH
-	trafficUtils.PrintLog("arch type detected", "arch", arch)
-	if strings.Contains(arch, "amd") {
-		return true
-	}
-	return false
-}
 
 func main() {
 	// Setting GC percent as 50, uses less memory overhead.
@@ -89,27 +30,67 @@ func main() {
 	run()
 }
 
+func loadPrintBpfLogs() bool {
+	printLogs := false
+	trafficUtils.InitVar("PRINT_BPF_LOGS", &printLogs)
+	return printLogs
+}
+
+func loadChunkSizeLimit() uint32 {
+	limit := 4
+	trafficUtils.InitVar("BPF_CHUNK_SIZE_LIMIT", &limit)
+	return uint32(limit)
+}
+
+func loadMaxConnectionMapSize() uint32 {
+	size := 131072
+	trafficUtils.InitVar("TRAFFIC_MAX_CONNECTION_MAP_SIZE", &size)
+	return uint32(size)
+}
+
 func run() {
-	byteString, err := os.ReadFile("./kernel/module.cc")
-	if err != nil {
-		slog.Error("failed to read kernel module", "error", err)
-		panic(err)
-	}
-	source = string(byteString)
-
-	replaceBpfLogsMacros()
-	replaceBpfChunkSizeMacros()
-	replaceMaxConnectionMapSize()
-	replaceArchType()
-
 	bpfwrapper.DeleteExistingAktoKernelProbes()
 
-	bpfModule := bcc.NewModule(source, []string{})
-	if bpfModule == nil {
-		slog.Error("failed to create BPF module", "error", "module is nil")
-		panic("bpf module is nil")
+	printBpfLogs := loadPrintBpfLogs()
+	chunkSizeLimit := loadChunkSizeLimit()
+	maxConnMapSize := loadMaxConnectionMapSize()
+
+	spec, err := kernel.LoadModule()
+	if err != nil {
+		slog.Error("failed to load BPF spec", "error", err)
+		panic(err)
 	}
-	defer bpfModule.Close()
+	defer spec.Close()
+
+	constants := map[string]interface{}{
+		"print_bpf_logs":                     printBpfLogs,
+		"chunk_size_limit":                    chunkSizeLimit,
+		"traffic_max_connection_map_size":     maxConnMapSize,
+	}
+	if err := spec.RewriteConstants(constants); err != nil {
+		slog.Error("failed to rewrite BPF constants", "error", err)
+		panic(err)
+	}
+
+	var objs kernel.ModuleObjects
+	if err := spec.LoadAndAssign(&objs, nil); err != nil {
+		slog.Error("failed to load BPF objects", "error", err)
+		panic(err)
+	}
+	defer objs.Close()
+
+	programIndex, err := bpfwrapper.BuildProgramIndex(&objs.ModulePrograms)
+	if err != nil {
+		slog.Error("failed to build program index", "error", err)
+		panic(err)
+	}
+	mapIndex, err := bpfwrapper.BuildMapIndex(&objs.ModuleMaps)
+	if err != nil {
+		slog.Error("failed to build map index", "error", err)
+		panic(err)
+	}
+
+	ssl.InitMaps(mapIndex)
 
 	db.InitMongoClient()
 	defer db.CloseMongoClient()
@@ -128,76 +109,104 @@ func run() {
 	trafficMetrics.InitTrafficMaps()
 	trafficMetrics.StartMetricsTicker()
 
-	callbacks := make([]*bpfwrapper.ProbeChannel, 0)
-
 	captureSsl := os.Getenv("CAPTURE_SSL")
 	captureEgress := os.Getenv("CAPTURE_EGRESS")
 	captureAll := "true"
-	captureAllEnv := os.Getenv("CAPTURE_ALL")
-	if len(captureAllEnv) != 0 {
-		captureAll = captureAllEnv
+	if val := os.Getenv("CAPTURE_ALL"); val != "" {
+		captureAll = val
 	}
 
+	channels := map[string]*bpfwrapper.ProbeChannel{
+		"socket_open_events":  bpfwrapper.NewProbeChannel("socket_open_events", bpfwrapper.SocketOpenEventCallback),
+		"socket_data_events":  bpfwrapper.NewProbeChannel("socket_data_events", bpfwrapper.SocketDataEventCallback),
+		"socket_close_events": bpfwrapper.NewProbeChannel("socket_close_events", bpfwrapper.SocketCloseEventCallback),
+	}
+
+	perfMaps := map[string]*ebpf.Map{
+		"socket_open_events":  mapIndex["socket_open_events"],
+		"socket_data_events":  mapIndex["socket_data_events"],
+		"socket_close_events": mapIndex["socket_close_events"],
+	}
+
+	if err := bpfwrapper.LaunchPerfBufferConsumers(connectionFactory, channels, perfMaps); err != nil {
+		slog.Error("failed to launch perf buffer consumers", "error", err)
+		panic(err)
+	}
+	defer func() {
+		for name, ch := range channels {
+			if err := ch.Close(); err != nil {
+				slog.Warn("failed to close perf channel", "channel", name, "error", err)
+			}
+		}
+	}()
+
 	hooks := make([]bpfwrapper.Kprobe, 0)
-	callbacks = append(callbacks, bpfwrapper.NewProbeChannel("socket_open_events", bpfwrapper.SocketOpenEventCallback))
 	hooks = append(hooks, bpfwrapper.Level1hooks...)
 	hooks = append(hooks, bpfwrapper.Level1hooksType2...)
-	callbacks = append(callbacks, bpfwrapper.NewProbeChannel("socket_data_events", bpfwrapper.SocketDataEventCallback))
-	if len(captureSsl) == 0 || captureSsl == "false" || captureAll == "true" {
-		if len(captureEgress) > 0 && captureEgress == "true" {
+
+	if captureSsl == "true" && captureAll != "true" {
+		// Skip data probes when SSL only is requested
+	} else {
+		if captureEgress == "true" {
 			hooks = append(hooks, bpfwrapper.Level2hooksEgress...)
 			hooks = append(hooks, bpfwrapper.Level3hooksEgress...)
 		} else {
 			hooks = append(hooks, bpfwrapper.Level2hooks...)
 			hooks = append(hooks, bpfwrapper.Level3hooks...)
-
 		}
 	}
-	callbacks = append(callbacks, bpfwrapper.NewProbeChannel("socket_close_events", bpfwrapper.SocketCloseEventCallback))
 	hooks = append(hooks, bpfwrapper.Level4hooks...)
 
-	if err := bpfwrapper.LaunchPerfBufferConsumers(bpfModule, connectionFactory, callbacks); err != nil {
-		slog.Error("failed to launch perf buffer consumers", "error", err)
+	kprobeLinks, err := bpfwrapper.AttachKprobes(programIndex, hooks)
+	if err != nil {
+		slog.Error("failed to attach kprobes", "error", err)
 		panic(err)
 	}
-
-	if err := bpfwrapper.AttachKprobes(bpfModule, hooks); err != nil {
-		fmt.Errorf("Error in attaching kprobes %v", err)
-	}
+	defer func() {
+		for _, l := range kprobeLinks {
+			if l == nil {
+				continue
+			}
+			if err := l.Close(); err != nil {
+				slog.Warn("failed to close kprobe link", "error", err)
+			}
+		}
+	}()
 
 	processFactory := process.NewFactory()
 
-	var isRunning_2 bool
-	var mu_2 = &sync.Mutex{}
+	var isRunning bool
+	var mu sync.Mutex
 
 	pollInterval := 20 * time.Minute
-
 	trafficUtils.InitVar("UPROBE_POLL_INTERVAL", &pollInterval)
 
-	ssl.InitMaps(bpfModule)
+	if captureSsl == "true" || captureAll == "true" {
+		processFactory.AddNewProcessesToProbe(programIndex)
+	}
 
 	if captureSsl == "true" || captureAll == "true" {
 		go func() {
 			slog.Debug("Starting to attach to processes in ticker start")
-			ticker := time.NewTicker(pollInterval) // Create a ticker to trigger every minute
+			ticker := time.NewTicker(pollInterval)
 			defer ticker.Stop()
 			for range ticker.C {
 				slog.Debug("Starting to attach to processes in ticker")
-				if !isRunning_2 {
-					mu_2.Lock()
-					if isRunning_2 {
-						mu_2.Unlock()
-						return
+				if !isRunning {
+					mu.Lock()
+					if isRunning {
+						mu.Unlock()
+						continue
 					}
-					isRunning_2 = true
-					mu_2.Unlock()
+					isRunning = true
+					mu.Unlock()
 
 					slog.Info("Starting to attach to processes")
-					processFactory.AddNewProcessesToProbe(bpfModule)
+					processFactory.AddNewProcessesToProbe(programIndex)
 					slog.Debug("Ended attaching to processes")
-					mu_2.Lock()
-					isRunning_2 = false
-					mu_2.Unlock()
+					mu.Lock()
+					isRunning = false
+					mu.Unlock()
 				}
 				slog.Debug("Ended attaching to processes in ticker")
 			}
@@ -209,20 +218,13 @@ func run() {
 	trafficUtils.InitVar("AKTO_DEBUG_MEM_PROFILING", &doProfiling)
 
 	if doProfiling {
-		ticker := time.NewTicker(time.Minute) // Create a ticker to trigger every minute
+		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 
 		for range ticker.C {
-			captureMemoryProfile() // Capture memory profile every time the ticker ticks
+			captureMemoryProfile()
 		}
 	}
-
-	//ticker := time.NewTicker(15 * time.Second)
-	//defer ticker.Stop()
-	//
-	//for range ticker.C {
-	//	go captureCpuProfile()
-	//}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM)
@@ -233,6 +235,8 @@ func run() {
 		slog.Info("Stopping pod watcher")
 		close(stopCh)
 	}
+
+	processFactory.CloseAll()
 
 	slog.Info("signaled to terminate")
 }

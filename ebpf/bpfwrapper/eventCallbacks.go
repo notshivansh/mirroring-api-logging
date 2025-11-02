@@ -1,18 +1,18 @@
 package bpfwrapper
 
 import (
-	"bytes"
-	"encoding/binary"
-	"log/slog"
-	"sync"
-	"unsafe"
+    "bytes"
+    "encoding/binary"
+    "log/slog"
+    "runtime"
+    "sync"
+    "unsafe"
 
-	"github.com/akto-api-security/mirroring-api-logging/ebpf/connections"
-	"github.com/akto-api-security/mirroring-api-logging/ebpf/structs"
+    "github.com/akto-api-security/mirroring-api-logging/ebpf/connections"
+    "github.com/akto-api-security/mirroring-api-logging/ebpf/structs"
 
-	"github.com/akto-api-security/mirroring-api-logging/ebpf/utils"
-	metaUtils "github.com/akto-api-security/mirroring-api-logging/trafficUtil/utils"
-	"github.com/iovisor/gobpf/bcc"
+    "github.com/akto-api-security/mirroring-api-logging/ebpf/utils"
+    metaUtils "github.com/akto-api-security/mirroring-api-logging/trafficUtil/utils"
 )
 
 func SocketOpenEventCallback(inputChan chan []byte, connectionFactory *connections.Factory) {
@@ -32,7 +32,7 @@ func SocketOpenEventCallback(inputChan chan []byte, connectionFactory *connectio
 			globalReaderLock.Lock()
 			defer globalReaderLock.Unlock()
 			globalReader.Reset(data)
-			return binary.Read(globalReader, bcc.GetHostByteOrder(), &event)
+            return binary.Read(globalReader, hostByteOrder(), &event)
 		}()
 		if err != nil {
 			slog.Error("Failed to decode received data on socket open", "error", err)
@@ -60,7 +60,7 @@ func SocketCloseEventCallback(inputChan chan []byte, connectionFactory *connecti
 			globalReaderLock.Lock()
 			defer globalReaderLock.Unlock()
 			globalReader.Reset(data)
-			return binary.Read(globalReader, bcc.GetHostByteOrder(), &event)
+            return binary.Read(globalReader, hostByteOrder(), &event)
 		}()
 		if err != nil {
 			slog.Error("Failed to decode received data on socket close", "error", err)
@@ -101,6 +101,15 @@ func init() {
 	metaUtils.InitVar("TRAFFIC_IGNORE_DEFAULT_PORTS", &ignorePorts)
 }
 
+func hostByteOrder() binary.ByteOrder {
+    switch runtime.GOARCH {
+    case "amd64", "arm64", "ppc64le", "riscv64":
+        return binary.LittleEndian
+    default:
+        return binary.LittleEndian
+    }
+}
+
 func min(a, b int32) int32 {
 	if a < b {
 		return a
@@ -131,7 +140,7 @@ func SocketDataEventCallback(inputChan chan []byte, connectionFactory *connectio
 			globalReaderLock.Lock()
 			defer globalReaderLock.Unlock()
 			globalReader.Reset(data[:eventAttributesSize])
-			return binary.Read(globalReader, bcc.GetHostByteOrder(), &event.Attr)
+            return binary.Read(globalReader, hostByteOrder(), &event.Attr)
 		}(); err != nil {
 			slog.Error("Failed to decode received data", "error", err)
 			continue

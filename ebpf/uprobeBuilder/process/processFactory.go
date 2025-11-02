@@ -8,7 +8,8 @@ import (
 
 	"github.com/akto-api-security/mirroring-api-logging/ebpf/uprobeBuilder/ssl"
 	"github.com/akto-api-security/mirroring-api-logging/trafficUtil/utils"
-	"github.com/iovisor/gobpf/bcc"
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"github.com/shirou/gopsutil/process"
 )
 
@@ -24,6 +25,7 @@ type Process struct {
 	containerId string // cgroup
 	linkType    LinkType
 	probeType   ssl.ProbeType
+	links       []link.Link
 	// command     string // cmdline
 	// ppid        int32  // stat [4]
 }
@@ -51,7 +53,7 @@ func init() {
 	utils.InitVar("PROBE_ALL_PID", &probeAllPid)
 }
 
-func (processFactory *ProcessFactory) AddNewProcessesToProbe(bpfModule *bcc.Module) {
+func (processFactory *ProcessFactory) AddNewProcessesToProbe(programs map[string]*ebpf.Program) {
 
 	pidList, err := process.Pids()
 	if err != nil {
@@ -77,6 +79,7 @@ func (processFactory *ProcessFactory) AddNewProcessesToProbe(bpfModule *bcc.Modu
 		if ok {
 			probeType := processFactory.processMap[pid].probeType
 			ssl.DeletePidFromBPFMap(probeType, pid)
+			closeLinks(processFactory.processMap[pid].links)
 			delete(processFactory.processMap, pid)
 		}
 	}
@@ -116,7 +119,7 @@ func (processFactory *ProcessFactory) AddNewProcessesToProbe(bpfModule *bcc.Modu
 
 			slog.Debug("Attempting for process", "pid", pid, "libraries", len(libraries))
 			// openssl probes here are being attached on dynamically linked SSL libraries only.
-			attached, err := ssl.TryOpensslProbes(libraries, bpfModule)
+			attached, links, err := ssl.TryOpensslProbes(libraries, programs)
 
 			if len(containers) == 0 {
 				containers = append(containers, "unknown")
@@ -128,6 +131,7 @@ func (processFactory *ProcessFactory) AddNewProcessesToProbe(bpfModule *bcc.Modu
 					containerId: containers[0],
 					linkType:    DynamicLink,
 					probeType:   ssl.OpenSSL,
+					links:       links,
 				}
 				processFactory.processMap[pid] = p
 				continue
@@ -135,13 +139,14 @@ func (processFactory *ProcessFactory) AddNewProcessesToProbe(bpfModule *bcc.Modu
 				slog.Error("openSSL probing error", "pid", pid, "error", err)
 			}
 
-			attached, err = ssl.TryGoTLSProbes(pid, libraries, bpfModule)
+			attached, links, err = ssl.TryGoTLSProbes(pid, libraries, programs)
 			if attached {
 				p := Process{
 					pid:         pid,
 					containerId: containers[0],
 					linkType:    StaticLink,
 					probeType:   ssl.GoTLS,
+					links:       links,
 				}
 				processFactory.processMap[pid] = p
 				continue
@@ -149,13 +154,14 @@ func (processFactory *ProcessFactory) AddNewProcessesToProbe(bpfModule *bcc.Modu
 				slog.Error("GoTLS probing error", "pid", pid, "error", err)
 			}
 
-			attached, err = ssl.TryNodeProbes(pid, libraries, bpfModule)
+			attached, links, err = ssl.TryNodeProbes(pid, libraries, programs)
 			if attached {
 				p := Process{
 					pid:         pid,
 					containerId: containers[0],
 					linkType:    StaticLink,
 					probeType:   ssl.Node,
+					links:       links,
 				}
 				processFactory.processMap[pid] = p
 				continue
@@ -176,4 +182,24 @@ func checkSelf(pid int32) bool {
 		return true
 	}
 	return false
+}
+
+func closeLinks(links []link.Link) {
+	for _, l := range links {
+		if l == nil {
+			continue
+		}
+		if err := l.Close(); err != nil {
+			slog.Warn("failed to close uprobe link", "error", err)
+		}
+	}
+}
+
+func (processFactory *ProcessFactory) CloseAll() {
+	processFactory.mutex.Lock()
+	defer processFactory.mutex.Unlock()
+	for pid, proc := range processFactory.processMap {
+		slog.Debug("Closing process probes", "pid", pid)
+		closeLinks(proc.links)
+	}
 }
